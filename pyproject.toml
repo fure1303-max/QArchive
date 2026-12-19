@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qarchive"
+version = "0.1.0"
+description = "Local offline QQ group chat archive, search engine, and memory explorer"
+readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "地橘子不爱吃橘子" },
+]
+keywords = ["qq", "ntqq", "chat-archive", "local-first", "sqlite", "fts5", "fastapi", "react"]
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=42.0",
+    "jieba>=0.42.1",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "pillow>=10.0",
+    "httpx>=0.27",
+    "pysilk-mod>=1.6.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pyinstaller>=6.0",
+]
+
+[project.scripts]
+qarchive = "qarchive.cli:main"
+qarchive-launch = "qarchive.launcher:main"
+
+[project.urls]
+Homepage = "https://github.com/fure1303-max/QArchive"
+Repository = "https://github.com/fure1303-max/QArchive"
+Issues = "https://github.com/fure1303-max/QArchive/issues"
+
+[tool.setuptools.packages.find]
+include = ["qarchive*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

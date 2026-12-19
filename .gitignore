@@ -1,0 +1,20 @@
+# Never commit private chat data, decrypted databases, keys, or media
+data/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*.qarchive.zip
+key_map*.json
+.env
+*.local
+secrets.*
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+web/dist/
+dist/
+build/
+*.egg-info/
