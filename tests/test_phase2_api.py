@@ -202,8 +202,9 @@ def test_gallery_media_security_bookmarks_and_import_wizard(tmp_path: Path):
     assert client.get(media_url).status_code == 200
     assert client.get(media_url + "?thumb=1").status_code == 200
 
-    # Path traversal blocked
-    assert client.get("/api/archives/100001/media/../../archive.db").status_code in (400, 404)
+    # Path traversal blocked (normalized path may hit 405 Method Not Allowed when web/dist is absent)
+    assert client.get("/api/archives/100001/media/../../archive.db").status_code in (400, 404, 405)
+    assert client.get("/api/archives/100001/media/%2e%2e/archive.db").status_code in (400, 404)
 
     # Bookmarks & Collections
     col = client.post("/api/archives/100001/collections", json={"name": "名场面"}).json()
