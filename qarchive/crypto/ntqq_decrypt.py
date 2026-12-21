@@ -39,6 +39,8 @@ class DecryptResult:
     ok: bool
     tables: int = 0
     bad_hmac_pages: int = 0
+    wal_frames_replayed: int = 0
+    integrity_ok: bool = True
     elapsed_sec: float = 0.0
     error: str = ""
 
@@ -194,6 +196,7 @@ def _scan_windows_qq_memory(
     ordered = sorted(pids, key=lambda p: (0 if has_wrapper(p) else 1, p))
     remaining = set(salt_hexes)
     hits: Dict[str, Tuple[int, str]] = {}
+    opened_any = False
 
     for idx_pid, pid in enumerate(ordered):
         if not remaining:
@@ -205,6 +208,7 @@ def _scan_windows_qq_memory(
         )
         if not handle:
             continue
+        opened_any = True
 
         needles = [(sh.encode("ascii"), sh) for sh in remaining]
         mbi = MBI()
@@ -251,6 +255,12 @@ def _scan_windows_qq_memory(
             addr = nxt
         windll.kernel32.CloseHandle(handle)
 
+    if ordered and not opened_any:
+        raise PermissionError(
+            "检测到 QQ 正在运行，但当前权限不足以读取其进程内存（可能 QQ 正以管理员身份运行）。"
+            "请右键点击 QArchive.exe 选择「以管理员身份运行」后重试。"
+        )
+
     return hits
 
 
@@ -270,19 +280,266 @@ def extract_keys(
         if verify_key_hmac(salt_map[sh][0][1], bytes.fromhex(kh)):
             verified[sh] = kh
 
-    out_key_file.parent.mkdir(parents=True, exist_ok=True)
-    out_key_file.write_text(
-        json.dumps(
-            {
-                "db_dir": str(db_dir),
-                "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "key_map": verified,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    return verified
+    existing: Dict[str, str] = {}
+    if out_key_file.is_file():
+        try:
+            existing = dict(json.loads(out_key_file.read_text(encoding="utf-8")).get("key_map", {}))
+        except Exception:
+            existing = {}
+    merged = {**existing, **verified}
+
+    if merged:
+        out_key_file.parent.mkdir(parents=True, exist_ok=True)
+        out_key_file.write_text(
+            json.dumps(
+                {
+                    "db_dir": str(db_dir),
+                    "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "key_map": merged,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    return merged
+
+
+def _wal_checksum(
+    data: bytes, s0: int = 0, s1: int = 0, big_endian: bool = False
+) -> Tuple[int, int]:
+    """Compute SQLite WAL cumulative checksum over an 8-byte-aligned buffer."""
+    fmt = ">2I" if big_endian else "<2I"
+    for x0, x1 in struct.iter_unpack(fmt, data):
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def _read_wal_header_sig(wal_path: Path) -> Optional[Tuple[int, int, int]]:
+    """Return (checkpoint_seq, salt1, salt2) if wal_path has a valid SQLite WAL header."""
+    try:
+        if not wal_path.is_file() or wal_path.stat().st_size < 32:
+            return None
+        with open(wal_path, "rb") as f:
+            hdr = f.read(32)
+        if len(hdr) < 32:
+            return None
+        magic, _ver, pg_sz, ckpt_seq, s1, s2, hc1, hc2 = struct.unpack(">8I", hdr)
+        if magic not in (0x377F0682, 0x377F0683) or pg_sz != PAGE_SIZE:
+            return None
+        c1, c2 = _wal_checksum(hdr[:24], 0, 0, big_endian=(magic == 0x377F0683))
+        if (c1, c2) != (hc1, hc2):
+            return None
+        return (ckpt_seq, s1, s2)
+    except OSError:
+        return None
+
+
+def _parse_committed_wal_pages(wal_path: Path) -> Tuple[Dict[int, bytes], int, int]:
+    """Read and validate all committed SQLCipher frames from a live SQLite -wal file.
+
+    Returns (committed_pages_by_pgno, final_db_pages, committed_frame_count).
+    """
+    try:
+        if not wal_path.is_file() or wal_path.stat().st_size < 32:
+            return {}, 0, 0
+        wb = wal_path.read_bytes()
+    except OSError:
+        return {}, 0, 0
+
+    if len(wb) < 32:
+        return {}, 0, 0
+    magic, _ver, pg_sz, _ckpt_seq, s1, s2, hc1, hc2 = struct.unpack(">8I", wb[:32])
+    if magic not in (0x377F0682, 0x377F0683) or pg_sz != PAGE_SIZE:
+        return {}, 0, 0
+
+    big_endian = magic == 0x377F0683
+    c1, c2 = _wal_checksum(wb[:24], 0, 0, big_endian=big_endian)
+    if (c1, c2) != (hc1, hc2):
+        return {}, 0, 0
+
+    committed: Dict[int, bytes] = {}
+    pending: List[Tuple[int, bytes]] = []
+    committed_frames = 0
+    final_db_pages = 0
+    frame_size = 24 + PAGE_SIZE
+    off = 32
+
+    while off + frame_size <= len(wb):
+        fhdr = wb[off : off + 24]
+        pgno, db_sz, fs1, fs2, fc1, fc2 = struct.unpack(">6I", fhdr)
+        if fs1 != s1 or fs2 != s2 or pgno == 0:
+            break
+        page_raw = wb[off + 24 : off + frame_size]
+        c1, c2 = _wal_checksum(fhdr[:8], c1, c2, big_endian=big_endian)
+        c1, c2 = _wal_checksum(page_raw, c1, c2, big_endian=big_endian)
+        if (c1, c2) != (fc1, fc2):
+            break
+        pending.append((pgno, page_raw))
+        if db_sz > 0:
+            for p, data in pending:
+                committed[p] = data
+            committed_frames += len(pending)
+            pending.clear()
+            final_db_pages = db_sz
+        off += frame_size
+
+    return committed, final_db_pages, committed_frames
+
+
+def _remove_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = db_path.with_name(db_path.name + suffix)
+        try:
+            if sidecar.exists():
+                sidecar.unlink()
+        except OSError:
+            pass
+
+
+def _decrypt_db_once(
+    input_path: Path,
+    output_path: Path,
+    enc_key_bytes: bytes,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> Tuple[DecryptResult, bool]:
+    t0 = time.time()
+    file_size = input_path.stat().st_size
+    if file_size < EXT_HEADER + PAGE_SIZE:
+        return (
+            DecryptResult(input_path.name, output_path, False, error="file too small"),
+            False,
+        )
+
+    wal_path = input_path.with_name(input_path.name + "-wal")
+    wal_sig_before = _read_wal_header_sig(wal_path)
+
+    total_pages = (file_size - EXT_HEADER) // PAGE_SIZE
+    bad_hmac = 0
+    wal_replayed = 0
+    zero_pad = b"\x00" * RESERVE
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _remove_sidecars(output_path)
+
+    with open(input_path, "rb") as fin, open(output_path, "w+b") as fout:
+        fin.seek(EXT_HEADER)
+        page1 = fin.read(PAGE_SIZE)
+        salt = page1[:SALT_SIZE]
+        hmac_key = derive_hmac_key(enc_key_bytes, salt)
+        if not verify_page_hmac(page1, hmac_key, 1):
+            # Retry page 1 once in case QQ.exe was mid-checkpoint
+            time.sleep(0.05)
+            fin.seek(EXT_HEADER)
+            page1 = fin.read(PAGE_SIZE)
+            salt = page1[:SALT_SIZE]
+            hmac_key = derive_hmac_key(enc_key_bytes, salt)
+            if not verify_page_hmac(page1, hmac_key, 1):
+                return (
+                    DecryptResult(
+                        input_path.name, output_path, False, error="page 1 HMAC mismatch"
+                    ),
+                    False,
+                )
+
+        dec1 = decrypt_page(page1, enc_key_bytes, skip_salt=SALT_SIZE)
+        # Preserve original reserved-bytes byte (byte 20, e.g. 80) so SQLite usable page size matches!
+        full1 = bytearray(b"SQLite format 3\x00" + dec1 + zero_pad)
+        fout.write(full1[:PAGE_SIZE])
+
+        zero_page = b"\x00" * PAGE_SIZE
+        for pgno in range(2, total_pages + 1):
+            raw = fin.read(PAGE_SIZE)
+            if len(raw) < PAGE_SIZE:
+                break
+            if raw == zero_page:
+                # Preallocated/unused zero page — keep as zeros without wasting AES or flagging bad HMAC
+                fout.write(zero_page)
+                continue
+            if not verify_page_hmac(raw, hmac_key, pgno):
+                # Re-read this single page once in case QQ.exe was concurrently writing it
+                fin.seek(EXT_HEADER + (pgno - 1) * PAGE_SIZE)
+                retry_raw = fin.read(PAGE_SIZE)
+                if len(retry_raw) == PAGE_SIZE and verify_page_hmac(retry_raw, hmac_key, pgno):
+                    raw = retry_raw
+                else:
+                    bad_hmac += 1
+            fout.write(decrypt_page(raw, enc_key_bytes, skip_salt=0))
+            fout.write(zero_pad)
+            if progress_cb and pgno % 10000 == 0:
+                progress_cb(f"Decrypting {input_path.name}", pgno, total_pages)
+
+        # Replay committed SQLCipher frames from live -wal so uncheckpointed writes are included!
+        committed_wal, final_db_pages, _ = _parse_committed_wal_pages(wal_path)
+        if committed_wal:
+            for pgno in sorted(committed_wal.keys()):
+                raw_wal_page = committed_wal[pgno]
+                if not verify_page_hmac(raw_wal_page, hmac_key, pgno):
+                    continue
+                if pgno == 1:
+                    wdec1 = decrypt_page(raw_wal_page, enc_key_bytes, skip_salt=SALT_SIZE)
+                    wfull1 = bytearray(b"SQLite format 3\x00" + wdec1 + zero_pad)
+                    fout.seek(0)
+                    fout.write(wfull1[:PAGE_SIZE])
+                else:
+                    wdec = decrypt_page(raw_wal_page, enc_key_bytes, skip_salt=0)
+                    fout.seek((pgno - 1) * PAGE_SIZE)
+                    fout.write(wdec)
+                    fout.write(zero_pad)
+                wal_replayed += 1
+
+        # Normalize final file size & header: switch from WAL (2,2) to standalone rollback mode (1,1)
+        fout.flush()
+        if final_db_pages > 0:
+            fout.seek(0, os.SEEK_END)
+            if fout.tell() > final_db_pages * PAGE_SIZE:
+                fout.truncate(final_db_pages * PAGE_SIZE)
+            fout.seek(28)
+            fout.write(struct.pack(">I", final_db_pages))
+        fout.seek(18)
+        fout.write(b"\x01\x01")
+        fout.flush()
+
+    wal_sig_after = _read_wal_header_sig(wal_path)
+    wal_sig_changed = wal_sig_before != wal_sig_after
+
+    elapsed = time.time() - t0
+    try:
+        conn = sqlite3.connect(str(output_path))
+        try:
+            tables = len(
+                conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            )
+            qc = conn.execute("PRAGMA quick_check(1)").fetchall()
+            integrity_ok = bool(qc and qc[0] and str(qc[0][0]).lower() == "ok")
+        finally:
+            conn.close()
+        return (
+            DecryptResult(
+                db_name=input_path.name,
+                output_path=output_path,
+                ok=tables > 0,
+                tables=tables,
+                bad_hmac_pages=bad_hmac,
+                wal_frames_replayed=wal_replayed,
+                integrity_ok=integrity_ok,
+                elapsed_sec=elapsed,
+            ),
+            wal_sig_changed,
+        )
+    except Exception as exc:
+        return (
+            DecryptResult(
+                input_path.name,
+                output_path,
+                False,
+                bad_hmac_pages=bad_hmac,
+                wal_frames_replayed=wal_replayed,
+                integrity_ok=False,
+                error=str(exc),
+                elapsed_sec=elapsed,
+            ),
+            wal_sig_changed,
+        )
 
 
 def decrypt_db_file(
@@ -291,57 +548,39 @@ def decrypt_db_file(
     enc_key_bytes: bytes,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> DecryptResult:
-    t0 = time.time()
-    file_size = input_path.stat().st_size
-    if file_size < EXT_HEADER + PAGE_SIZE:
-        return DecryptResult(input_path.name, output_path, False, error="file too small")
-
-    total_pages = (file_size - EXT_HEADER) // PAGE_SIZE
-    bad_hmac = 0
-    zero_pad = b"\x00" * RESERVE
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(input_path, "rb") as fin, open(output_path, "wb") as fout:
-        fin.seek(EXT_HEADER)
-        page1 = fin.read(PAGE_SIZE)
-        salt = page1[:SALT_SIZE]
-        hmac_key = derive_hmac_key(enc_key_bytes, salt)
-        if not verify_page_hmac(page1, hmac_key, 1):
-            return DecryptResult(input_path.name, output_path, False, error="page 1 HMAC mismatch")
-
-        dec1 = decrypt_page(page1, enc_key_bytes, skip_salt=SALT_SIZE)
-        # Preserve original reserved-bytes byte (byte 20, e.g. 80) so SQLite usable page size matches!
-        full1 = bytearray(b"SQLite format 3\x00" + dec1 + zero_pad)
-        fout.write(full1[:PAGE_SIZE])
-
-        for pgno in range(2, total_pages + 1):
-            raw = fin.read(PAGE_SIZE)
-            if len(raw) < PAGE_SIZE:
-                break
-            if not verify_page_hmac(raw, hmac_key, pgno):
-                bad_hmac += 1
-            fout.write(decrypt_page(raw, enc_key_bytes, skip_salt=0))
-            fout.write(zero_pad)
-            if progress_cb and pgno % 10000 == 0:
-                progress_cb(f"Decrypting {input_path.name}", pgno, total_pages)
-
-    elapsed = time.time() - t0
-    try:
-        conn = sqlite3.connect(str(output_path))
-        tables = len(
-            conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        )
-        conn.close()
-        return DecryptResult(
-            db_name=input_path.name,
-            output_path=output_path,
-            ok=tables > 0,
-            tables=tables,
-            bad_hmac_pages=bad_hmac,
-            elapsed_sec=elapsed,
-        )
-    except Exception as exc:
-        return DecryptResult(input_path.name, output_path, False, error=str(exc), elapsed_sec=elapsed)
+    res, wal_changed = _decrypt_db_once(input_path, output_path, enc_key_bytes, progress_cb)
+    # If QQ.exe checkpointed mid-read or quick_check flagged a torn page, retry once into a fresh temp file
+    if res.ok and (not res.integrity_ok or wal_changed):
+        if progress_cb:
+            progress_cb(f"Verifying consistent snapshot of {input_path.name}", 0, 1)
+        time.sleep(0.35)
+        tmp_out = output_path.with_name(output_path.name + ".retry")
+        try:
+            res2, _ = _decrypt_db_once(input_path, tmp_out, enc_key_bytes, progress_cb)
+            better = (
+                res2.ok
+                and (
+                    (res2.integrity_ok and not res.integrity_ok)
+                    or (
+                        res2.integrity_ok == res.integrity_ok
+                        and res2.bad_hmac_pages <= res.bad_hmac_pages
+                    )
+                )
+            )
+            if better:
+                _remove_sidecars(output_path)
+                _remove_sidecars(tmp_out)
+                tmp_out.replace(output_path)
+                res2.output_path = output_path
+                return res2
+        finally:
+            try:
+                _remove_sidecars(tmp_out)
+                if tmp_out.exists():
+                    tmp_out.unlink()
+            except OSError:
+                pass
+    return res
 
 
 def decrypt_directory(
@@ -353,14 +592,21 @@ def decrypt_directory(
     progress_cb: Optional[ProgressCallback] = None,
 ) -> List[DecryptResult]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    salt_map = collect_db_salts(db_dir, only_names)
     if key_map is None:
         kf = key_file or (out_dir / "key_map.json")
+        cached: Dict[str, str] = {}
         if kf.is_file():
-            key_map = json.loads(kf.read_text(encoding="utf-8")).get("key_map", {})
+            try:
+                cached = dict(json.loads(kf.read_text(encoding="utf-8")).get("key_map", {}))
+            except Exception:
+                cached = {}
+        missing_salts = [sh for sh in salt_map if sh not in cached]
+        if cached and not missing_salts:
+            key_map = cached
         else:
             key_map = extract_keys(db_dir, kf, only_names=only_names, progress_cb=progress_cb)
 
-    salt_map = collect_db_salts(db_dir, only_names)
     results: List[DecryptResult] = []
     for sh, entries in salt_map.items():
         kh = key_map.get(sh)

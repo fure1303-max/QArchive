@@ -6,14 +6,30 @@ import json
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from qarchive.config import get_archives_dir
 from qarchive.storage.tokenizer import build_fts_query
+
+_TZ_CN = timezone(timedelta(hours=8))
+
+
+def _date_day_to_ts_bounds(date_day: str) -> Optional[Tuple[int, int]]:
+    """Convert YYYY-MM-DD (UTC+8) to inclusive (start_ts, end_ts) Unix seconds."""
+    s = (date_day or "").strip()
+    if len(s) != 10:
+        return None
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=_TZ_CN)
+        start = int(dt.timestamp())
+        return start, start + 86399
+    except ValueError:
+        return None
 
 MEDIA_TYPE_TO_BIT = {
     "image": 1,
@@ -39,6 +55,31 @@ class ArchiveService:
     def __init__(self, archives_dir: Optional[Path] = None) -> None:
         self.archives_dir = (archives_dir or get_archives_dir()).resolve()
         self.archives_dir.mkdir(parents=True, exist_ok=True)
+        self._cache_lock = threading.Lock()
+        self._analytics_cache: Dict[str, Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = {}
+
+    def _archive_db_signature(self, archive_id: str) -> Tuple[int, int, int, int]:
+        arch_dir = self.resolve_archive_dir(archive_id)
+        db_p = arch_dir / "archive.db"
+        wal_p = arch_dir / "archive.db-wal"
+        try:
+            st = db_p.stat()
+            db_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            db_sig = (0, 0)
+        try:
+            wst = wal_p.stat()
+            wal_sig = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            wal_sig = (0, 0)
+        return (db_sig[0], db_sig[1], wal_sig[0], wal_sig[1])
+
+    def invalidate_cache(self, archive_id: Optional[str] = None) -> None:
+        with self._cache_lock:
+            if archive_id is None:
+                self._analytics_cache.clear()
+            else:
+                self._analytics_cache.pop(archive_id, None)
 
     def resolve_archive_dir(self, archive_id: str) -> Path:
         if not archive_id or "/" in archive_id or "\\" in archive_id or ".." in archive_id:
@@ -50,6 +91,7 @@ class ArchiveService:
 
     def delete_archive(self, archive_id: str) -> bool:
         """Delete a local archive folder under archives_dir (never touches original QQ files)."""
+        self.invalidate_cache(archive_id)
         arch_dir = self.resolve_archive_dir(archive_id)
         last_err: Optional[Exception] = None
         for _ in range(3):
@@ -69,6 +111,8 @@ class ArchiveService:
         db_path = arch_dir / "archive.db"
         if readonly:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15.0)
+            conn.execute("PRAGMA cache_size = -32768;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
         else:
             conn = sqlite3.connect(str(db_path), timeout=15.0)
             conn.execute("PRAGMA foreign_keys = ON;")
@@ -219,15 +263,26 @@ class ArchiveService:
         limit = max(1, min(limit, 200))
         with self.connect(archive_id, readonly=True) as conn:
             if date_day:
-                # Jump to start of target day in true chronological order
-                rows = conn.execute(
-                    """
-                    SELECT * FROM messages
-                    WHERE date_day >= ?
-                    ORDER BY timestamp ASC, msg_seq ASC, id ASC LIMIT ?
-                    """,
-                    (date_day, limit),
-                ).fetchall()
+                # Jump to start of target day via idx_messages_time O(log N) seek
+                bounds = _date_day_to_ts_bounds(date_day)
+                if bounds is not None:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE timestamp >= ?
+                        ORDER BY timestamp ASC, msg_seq ASC, id ASC LIMIT ?
+                        """,
+                        (bounds[0], limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE date_day >= ?
+                        ORDER BY timestamp ASC, msg_seq ASC, id ASC LIMIT ?
+                        """,
+                        (date_day, limit),
+                    ).fetchall()
             elif before_id is not None:
                 cur = conn.execute(
                     "SELECT timestamp, msg_seq, id FROM messages WHERE id = ?",
@@ -395,11 +450,21 @@ class ArchiveService:
             where.append(f"m.sender_uin IN ({ph})")
             params.extend(sender_uins)
         if date_from:
-            where.append("m.date_day >= ?")
-            params.append(date_from)
+            b_from = _date_day_to_ts_bounds(date_from)
+            if b_from is not None:
+                where.append("m.timestamp >= ?")
+                params.append(b_from[0])
+            else:
+                where.append("m.date_day >= ?")
+                params.append(date_from)
         if date_to:
-            where.append("m.date_day <= ?")
-            params.append(date_to)
+            b_to = _date_day_to_ts_bounds(date_to)
+            if b_to is not None:
+                where.append("m.timestamp <= ?")
+                params.append(b_to[1])
+            else:
+                where.append("m.date_day <= ?")
+                params.append(date_to)
         if msg_types:
             ph = ",".join("?" * len(msg_types))
             where.append(f"m.msg_type IN ({ph})")
@@ -416,6 +481,7 @@ class ArchiveService:
 
         q_clean = q.strip()
         with self.connect(archive_id, readonly=True) as conn:
+            fts_only_expr: Optional[str] = None
             if q_clean and regex_mode:
                 try:
                     pattern = re.compile(q_clean, re.IGNORECASE)
@@ -431,6 +497,8 @@ class ArchiveService:
             elif q_clean:
                 fts_expr, excludes = build_fts_query(q_clean)
                 if fts_expr:
+                    if not where and not excludes:
+                        fts_only_expr = fts_expr
                     where.append(
                         "m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)"
                     )
@@ -440,7 +508,13 @@ class ArchiveService:
                     params.append(f"%{ex}%")
 
             clause = ("WHERE " + " AND ".join(where)) if where else ""
-            total = conn.execute(f"SELECT COUNT(*) FROM messages m {clause}", params).fetchone()[0]
+            if fts_only_expr is not None:
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?",
+                    (fts_only_expr,),
+                ).fetchone()[0]
+            else:
+                total = conn.execute(f"SELECT COUNT(*) FROM messages m {clause}", params).fetchone()[0]
             offset = (page - 1) * page_size
             rows = conn.execute(
                 f"""
@@ -816,6 +890,7 @@ class ArchiveService:
                     (json.dumps(clean_tags, ensure_ascii=False), uin),
                 )
             conn.commit()
+        self.invalidate_cache(archive_id)
         return self.get_member_profile(archive_id, uin)
 
     def get_media_gallery(
@@ -884,6 +959,11 @@ class ArchiveService:
 
     def get_analytics(self, archive_id: str) -> Dict[str, Any]:
         """Calendar heatmap, monthly totals, peak days, top speakers, night owls, media kings & reply pairs."""
+        sig = self._archive_db_signature(archive_id)
+        with self._cache_lock:
+            cached = self._analytics_cache.get(archive_id)
+            if cached and cached[0] == sig:
+                return cached[1]
         with self.connect(archive_id, readonly=True) as conn:
             daily = [
                 dict(r)
@@ -1118,7 +1198,7 @@ class ArchiveService:
                     }
                 )
 
-            return {
+            result = {
                 "daily_heatmap": daily,
                 "peak_days": peak_days,
                 "monthly": monthly,
@@ -1131,6 +1211,9 @@ class ArchiveService:
                 "media_kings": media_kings,
                 "top_reply_pairs": top_reply_pairs,
             }
+            with self._cache_lock:
+                self._analytics_cache[archive_id] = (sig, result)
+            return result
 
     # ── Collections & Bookmarks ──────────────────────────────────────────────
 

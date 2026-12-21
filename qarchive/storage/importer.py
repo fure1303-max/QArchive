@@ -68,6 +68,41 @@ def _load_group_names(decrypted_dir: Path) -> Dict[int, str]:
     return names
 
 
+def _salvage_rowid_ranges(
+    conn: sqlite3.Connection,
+    sql_template: str,
+    extra_params: Tuple = (),
+    chunk_size: int = 20000,
+):
+    """Yield rows from group_msg_table using rowid chunking + bisection to skip corrupt B-tree pages."""
+    try:
+        min_row = conn.execute("SELECT MIN(rowid), MAX(rowid) FROM group_msg_table").fetchone()
+    except sqlite3.DatabaseError:
+        min_row = (1, 50_000_000)
+    lo_all = int(min_row[0] or 1) if min_row else 1
+    hi_all = int(min_row[1] or 0) if min_row else 0
+    if hi_all < lo_all:
+        return
+
+    def _fetch_range(lo: int, hi: int) -> None:
+        try:
+            batch = conn.execute(sql_template, (lo, hi, *extra_params)).fetchall()
+            for r in batch:
+                yield r
+        except sqlite3.DatabaseError:
+            if lo >= hi:
+                return
+            mid = (lo + hi) // 2
+            yield from _fetch_range(lo, mid)
+            yield from _fetch_range(mid + 1, hi)
+
+    cur = lo_all
+    while cur <= hi_all:
+        end = min(cur + chunk_size - 1, hi_all)
+        yield from _fetch_range(cur, end)
+        cur = end + 1
+
+
 def list_available_groups(decrypted_dir: Path) -> List[GroupSummary]:
     """Scan decrypted nt_msg.db + optional group_info.db and list all archivable groups."""
     msg_db = decrypted_dir / "nt_msg.db"
@@ -78,29 +113,70 @@ def list_available_groups(decrypted_dir: Path) -> List[GroupSummary]:
     conn = sqlite3.connect(str(msg_db))
     summaries: List[GroupSummary] = []
     try:
-        rows = conn.execute(
-            """
-            SELECT "40027", COUNT(*), COUNT(DISTINCT "40033"),
-                   MIN(CASE WHEN "40050" > 0 THEN "40050" END),
-                   MAX("40050")
-            FROM group_msg_table
-            WHERE "40027" IS NOT NULL AND "40027" > 0
-            GROUP BY "40027"
-            ORDER BY COUNT(*) DESC
-            """
-        ).fetchall()
-        for gid, cnt, senders, tmin, tmax in rows:
-            gid_i = int(gid)
-            summaries.append(
-                GroupSummary(
-                    group_id=gid_i,
-                    group_name=group_names.get(gid_i, f"群 {gid_i}"),
-                    msg_count=int(cnt),
-                    sender_count=int(senders or 0),
-                    first_ts=int(tmin or 0),
-                    last_ts=int(tmax or 0),
+        rows = None
+        for table_clause in ("group_msg_table", "group_msg_table NOT INDEXED"):
+            try:
+                rows = conn.execute(
+                    f"""
+                    SELECT "40027", COUNT(*), COUNT(DISTINCT "40033"),
+                           MIN(CASE WHEN "40050" > 0 THEN "40050" END),
+                           MAX("40050")
+                    FROM {table_clause}
+                    WHERE "40027" IS NOT NULL AND "40027" > 0
+                    GROUP BY "40027"
+                    ORDER BY COUNT(*) DESC
+                    """
+                ).fetchall()
+                break
+            except sqlite3.DatabaseError:
+                rows = None
+
+        if rows is not None:
+            for gid, cnt, senders, tmin, tmax in rows:
+                gid_i = int(gid)
+                summaries.append(
+                    GroupSummary(
+                        group_id=gid_i,
+                        group_name=group_names.get(gid_i, f"群 {gid_i}"),
+                        msg_count=int(cnt),
+                        sender_count=int(senders or 0),
+                        first_ts=int(tmin or 0),
+                        last_ts=int(tmax or 0),
+                    )
                 )
-            )
+        else:
+            # Last-resort salvage: scan table by rowid ranges, skipping any corrupt page
+            agg: Dict[int, list] = {}
+            for gid, sender, ts in _salvage_rowid_ranges(
+                conn,
+                'SELECT "40027", "40033", "40050" FROM group_msg_table NOT INDEXED '
+                'WHERE rowid >= ? AND rowid <= ? AND "40027" IS NOT NULL AND "40027" > 0',
+            ):
+                gid_i = int(gid)
+                ts_i = int(ts or 0)
+                st = agg.get(gid_i)
+                if st is None:
+                    st = [0, set(), ts_i if ts_i > 0 else 0, ts_i]
+                    agg[gid_i] = st
+                st[0] += 1
+                if sender is not None:
+                    st[1].add(sender)
+                if ts_i > 0:
+                    if st[2] == 0 or ts_i < st[2]:
+                        st[2] = ts_i
+                    if ts_i > st[3]:
+                        st[3] = ts_i
+            for gid_i, st in sorted(agg.items(), key=lambda kv: kv[1][0], reverse=True):
+                summaries.append(
+                    GroupSummary(
+                        group_id=gid_i,
+                        group_name=group_names.get(gid_i, f"群 {gid_i}"),
+                        msg_count=int(st[0]),
+                        sender_count=len(st[1]),
+                        first_ts=int(st[2]),
+                        last_ts=int(st[3]),
+                    )
+                )
     finally:
         conn.close()
     return summaries
@@ -281,9 +357,19 @@ def build_or_merge_archive(
     member_dir, uid_to_uin = _load_member_directory(decrypted_dir, group_id)
 
     src_conn = sqlite3.connect(str(msg_db))
-    total_src = src_conn.execute(
-        'SELECT COUNT(*) FROM group_msg_table WHERE "40027" = ?', (group_id,)
-    ).fetchone()[0]
+    use_not_indexed = False
+    try:
+        total_src = src_conn.execute(
+            'SELECT COUNT(*) FROM group_msg_table WHERE "40027" = ?', (group_id,)
+        ).fetchone()[0]
+    except sqlite3.DatabaseError:
+        use_not_indexed = True
+        try:
+            total_src = src_conn.execute(
+                'SELECT COUNT(*) FROM group_msg_table NOT INDEXED WHERE "40027" = ?', (group_id,)
+            ).fetchone()[0]
+        except sqlite3.DatabaseError:
+            total_src = 0
 
     dst_conn = init_archive_db(archive_dir / "archive.db")
     dst_conn.execute("PRAGMA cache_size = -65536;")
@@ -304,22 +390,58 @@ def build_or_merge_archive(
     seen_members: Dict[int, dict] = {}
     alias_agg: Dict[Tuple[int, str], List[int]] = {}  # (uin, alias) -> [first_ts, last_ts, count]
 
-    cursor = src_conn.execute(
+    def _iter_source_batches():
+        tbl = "group_msg_table NOT INDEXED" if use_not_indexed else "group_msg_table"
+        sql = f"""
+            SELECT "40001", "40002", "40003", "40050", "40033", "40020",
+                   "40090", "40093", "40800", "40850", "40900", "40062"
+            FROM {tbl}
+            WHERE "40027" = ?
+            ORDER BY "40050" ASC, "40003" ASC, "40001" ASC
         """
-        SELECT "40001", "40002", "40003", "40050", "40033", "40020",
-               "40090", "40093", "40800", "40850", "40900", "40062"
-        FROM group_msg_table
-        WHERE "40027" = ?
-        ORDER BY "40050" ASC, "40003" ASC, "40001" ASC
-        """,
-        (group_id,),
-    )
+        try:
+            cur = src_conn.execute(sql, (group_id,))
+            while True:
+                batch = cur.fetchmany(batch_size)
+                if not batch:
+                    break
+                yield batch
+            return
+        except sqlite3.DatabaseError:
+            if not use_not_indexed:
+                try:
+                    cur = src_conn.execute(
+                        sql.replace("FROM group_msg_table", "FROM group_msg_table NOT INDEXED"),
+                        (group_id,),
+                    )
+                    while True:
+                        batch = cur.fetchmany(batch_size)
+                        if not batch:
+                            break
+                        yield batch
+                    return
+                except sqlite3.DatabaseError:
+                    pass
+
+        # Last-resort salvage by rowid range (skips corrupt B-tree pages)
+        buf = []
+        for row in _salvage_rowid_ranges(
+            src_conn,
+            'SELECT "40001", "40002", "40003", "40050", "40033", "40020", '
+            '"40090", "40093", "40800", "40850", "40900", "40062" '
+            'FROM group_msg_table NOT INDEXED '
+            'WHERE rowid >= ? AND rowid <= ? AND "40027" = ?',
+            extra_params=(group_id,),
+        ):
+            buf.append(row)
+            if len(buf) >= batch_size:
+                yield buf
+                buf = []
+        if buf:
+            yield buf
 
     processed = 0
-    while True:
-        rows = cursor.fetchmany(batch_size)
-        if not rows:
-            break
+    for rows in _iter_source_batches():
 
         with dst_conn:
             for (

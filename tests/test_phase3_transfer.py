@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 import time
 import zipfile
@@ -482,6 +483,37 @@ def test_universal_qq_discovery_and_userdata_ini(tmp_path: Path):
     parsed2 = parse_qq_userdata_info_ini(ini_file2)
     assert parsed2 == [tf_root]
 
+    # Bare drive letter in UserDataInfo.ini (e.g. 'D:') must normalize to drive root 'D:\\' on Windows
+    if os.name == "nt":
+        ini_drive = tmp_path / "UserDataInfoDrive.ini"
+        ini_drive.write_text(
+            "[UserDataSet]\r\nUserDataSavePathType=2\r\nUserDataSavePath=D:\r\n",
+            encoding="utf-8-sig",
+        )
+        parsed_drive = parse_qq_userdata_info_ini(ini_drive)
+        assert parsed_drive[0] == Path("D:\\")
+        assert parsed_drive[1] == Path("D:\\Tencent Files")
+
+    # Root-level account directly under custom drive root (no Tencent Files folder, e.g. D:\<qq>\nt_qq\nt_db)
+    fake_drive = tmp_path / "FakeDriveRoot"
+    root_qq_db = fake_drive / "987654321" / "nt_qq" / "nt_db"
+    root_qq_db.mkdir(parents=True)
+    (root_qq_db / "nt_msg.db").write_bytes(b"sqlite-root-level")
+    # Also nested 2 levels deep inside a custom cache folder (e.g. D:\QQ缓存\<qq>\nt_qq\nt_db)
+    nested_qq_db = fake_drive / "QQ缓存" / "555666777" / "nt_qq" / "nt_db"
+    nested_qq_db.mkdir(parents=True)
+    (nested_qq_db / "nt_msg.db").write_bytes(b"sqlite-nested-level")
+    # Also nested inside <custom>/Tencent Files/<qq>/nt_qq/nt_db (depth 3 from fake_drive)
+    deep_tf_db = fake_drive / "CustomApp" / "Tencent Files" / "444333222" / "nt_qq" / "nt_db"
+    deep_tf_db.mkdir(parents=True)
+    (deep_tf_db / "nt_msg.db").write_bytes(b"sqlite-deep-tf")
+
+    found_drive = discover_ntqq_accounts(extra_roots=[fake_drive])
+    found_db_dirs = {a.nt_db_dir for a in found_drive}
+    assert root_qq_db.resolve() in found_db_dirs
+    assert nested_qq_db.resolve() in found_db_dirs
+    assert deep_tf_db.resolve() in found_db_dirs
+
 
 def test_system_pick_path_validation(tmp_path: Path):
     client = TestClient(create_app(archives_dir=tmp_path / "archives", exports_dir=tmp_path / "exports"))
@@ -522,6 +554,115 @@ def test_demo_archive_generator(tmp_path: Path):
     assert analytics["summary"]["total_messages"] == 120
     assert len(analytics["top_reply_pairs"]) >= 1
     assert len(client.get("/api/archives/demo_100001/bookmarks").json()["bookmarks"]) == 3
+
+
+def test_fast_swap_large_package_merge(tmp_path: Path):
+    """Merging a huge incoming package (1,050 msgs) into a tiny local archive (5 msgs) uses fast-swap
+    and preserves local custom avatars, custom aliases, bookmarks, unique messages & FTS5 search."""
+    from qarchive.demo import create_demo_archive
+
+    # Friend PC: 1,050 messages archive -> export .qarchive.zip
+    friend_archives = tmp_path / "friend_archives"
+    friend_exports = tmp_path / "friend_exports"
+    create_demo_archive(archive_dir=friend_archives / "200002", message_count=1050)
+    friend_client = TestClient(create_app(archives_dir=friend_archives, exports_dir=friend_exports))
+    exp_job = friend_client.post(
+        "/api/archives/200002/export",
+        json={"include_custom_avatars": True, "include_bookmarks": True},
+    ).json()
+    exp_done = _wait_transfer_job(friend_client, exp_job["job_id"])
+    assert exp_done["status"] == "done"
+    pkg_path = exp_done["result"]["file_path"]
+
+    # Local PC: tiny 5-message archive with 1 unique local message, custom alias, custom avatar & bookmark
+    local_archives = tmp_path / "local_archives"
+    local_exports = tmp_path / "local_exports"
+    create_demo_archive(archive_dir=local_archives / "200002", message_count=5)
+    local_client = TestClient(create_app(archives_dir=local_archives, exports_dir=local_exports))
+
+    # Add a unique message only on Local PC + custom alias + custom avatar + bookmark on first member
+    local_members = local_client.get("/api/archives/200002/members").json()["members"]
+    target_uin = local_members[0]["uin"]
+    local_client.patch(
+        f"/api/archives/200002/members/{target_uin}",
+        json={"custom_alias": "本地专属外号", "custom_tags": ["元老"]},
+    )
+    local_custom_bytes = _png_bytes((255, 100, 0))
+    up_r = local_client.post(
+        f"/api/archives/200002/avatars/{target_uin}",
+        files={"file": ("me.png", local_custom_bytes, "image/png")},
+    )
+    assert up_r.status_code == 200
+
+    # Insert 1 unique local-only message directly to ensure fast-swap folds local-only rows + FTS5
+    conn = sqlite3.connect(str(local_archives / "200002" / "archive.db"))
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO messages (
+                dedup_key, group_id, msg_seq, msg_random, timestamp, date_day,
+                sender_uin, sender_uid, sender_name_snapshot, msg_type,
+                plain_text, segments_json, reply_to_seq, has_media, source_tag
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "local-only-unique-key-999",
+                200002,
+                9999999,
+                123456,
+                1766000000,
+                "2025-12-18",
+                target_uin,
+                "",
+                "本地测试号",
+                "text",
+                "绝版本地独家回忆暗号",
+                '[{"type":"text","text":"绝版本地独家回忆暗号"}]',
+                0,
+                0,
+                "local",
+            ),
+        )
+        local_only_id = int(cur.lastrowid)
+        conn.execute(
+            "INSERT INTO bookmarks (collection_id, start_msg_id, end_msg_id, title, note, tags_json, created_at) "
+            "VALUES (NULL, ?, ?, '本地独家收藏', '必须保留', '[]', 1766000001)",
+            (local_only_id, local_only_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Execute smart-merge (triggers _import_merge_fast_swap!)
+    imp_job = local_client.post(
+        "/api/transfer/import/execute",
+        json={"package_path": pkg_path, "target_archive_id": "200002"},
+    ).json()
+    imp_done = _wait_transfer_job(local_client, imp_job["job_id"])
+    assert imp_done["status"] == "done", imp_done
+    assert imp_done["result"]["mode"] == "merge"
+    assert imp_done["result"]["total_messages"] >= 1051
+
+    # Verify local custom alias, custom tags, custom avatar survived!
+    prof = local_client.get(f"/api/archives/200002/members/{target_uin}").json()
+    assert prof["custom_alias"] == "本地专属外号"
+    assert "元老" in prof["custom_tags"]
+    assert prof["avatar_active_layer"] == "custom"
+
+    # Verify local-only unique message is FTS5 searchable!
+    sr = local_client.get("/api/archives/200002/search", params={"q": "绝版本地独家回忆暗号"}).json()
+    assert sr["total"] == 1
+
+    # Verify local bookmark survived and points to the remapped message!
+    bms = local_client.get("/api/archives/200002/bookmarks").json()["bookmarks"]
+    assert any(b["title"] == "本地独家收藏" and b["preview_text"] == "绝版本地独家回忆暗号" for b in bms)
+
+    # Verify analytics cache works and matches updated total
+    an = local_client.get("/api/archives/200002/analytics").json()
+    assert an["summary"]["total_messages"] >= 1051
+    # Second call hits cache cleanly
+    an2 = local_client.get("/api/archives/200002/analytics").json()
+    assert an2["summary"]["total_messages"] == an["summary"]["total_messages"]
 
 
 

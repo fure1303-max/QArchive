@@ -9,7 +9,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from qarchive.config import discover_ntqq_accounts, get_archives_dir, get_decrypted_dir
+from qarchive.config import (
+    discover_ntqq_accounts,
+    get_archives_dir,
+    get_decrypted_dir,
+    normalize_user_path,
+)
 from qarchive.crypto import decrypt_directory
 from qarchive.storage import build_or_merge_archive, list_available_groups
 
@@ -69,7 +74,7 @@ class ImportJobManager:
             return [j.to_dict() for j in items[:30]]
 
     def discover_sources(self, extra_roots: Optional[List[str]] = None) -> Dict[str, Any]:
-        roots = [Path(r) for r in extra_roots] if extra_roots else None
+        roots = [normalize_user_path(r) for r in extra_roots if r and r.strip()] if extra_roots else None
         accounts = discover_ntqq_accounts(roots)
         dec_root = get_decrypted_dir()
         decrypted_dirs = []

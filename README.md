@@ -102,7 +102,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_portable.ps1
 
 打包完成后会生成：
 - 绿色免安装目录：`dist\QArchive\`（含带专属图标的 `QArchive.exe`、`体验演示模式.bat`、`使用说明.txt`）
-- 可直接分发的压缩包：`dist\QArchive-v0.1.0-win64-portable.zip`
+- 可直接分发的压缩包：`dist\QArchive-v0.1.1-win64-portable.zip`
 
 ---
 

@@ -159,6 +159,7 @@ class TransferService:
         self.exports_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._jobs: Dict[str, TransferJobState] = {}
+        self._manifest_cache: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 
     @property
     def incoming_dir(self) -> Path:
@@ -439,12 +440,23 @@ class TransferService:
             except OSError:
                 continue
             manifest: Dict[str, Any] = {}
-            try:
-                with zipfile.ZipFile(fp, "r") as zf:
-                    if "manifest.json" in zf.namelist():
-                        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            except Exception:
-                manifest = {}
+            cache_key = str(fp)
+            with self._lock:
+                cached = self._manifest_cache.get(cache_key)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                manifest = cached[2]
+            else:
+                try:
+                    with zipfile.ZipFile(fp, "r") as zf:
+                        try:
+                            m_info = zf.getinfo("manifest.json")
+                            manifest = json.loads(zf.read(m_info).decode("utf-8"))
+                        except KeyError:
+                            manifest = {}
+                except Exception:
+                    manifest = {}
+                with self._lock:
+                    self._manifest_cache[cache_key] = (st.st_mtime_ns, st.st_size, manifest)
 
             entries.append(
                 (
@@ -505,12 +517,11 @@ class TransferService:
         manifest: Dict[str, Any] = {}
         with zipfile.ZipFile(pkg, "r") as zf:
             _validate_zip_members(zf)
-            names = set(zf.namelist())
-            if "manifest.json" in names:
-                try:
-                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-                except Exception:
-                    manifest = {}
+            try:
+                m_info = zf.getinfo("manifest.json")
+                manifest = json.loads(zf.read(m_info).decode("utf-8"))
+            except Exception:
+                manifest = {}
 
             if not manifest or not (manifest.get("archive_id") or manifest.get("group_id")):
                 with tempfile.TemporaryDirectory(dir=self.exports_dir, prefix=".inspect_") as tmpd:
@@ -664,6 +675,7 @@ class TransferService:
             if target_dir.exists():
                 raise FileExistsError(f"Target archive directory already exists: {archive_id}")
             staging_dir.rename(target_dir)
+            self.archives.invalidate_cache(archive_id)
 
             db_summary = _read_db_summary(target_dir / "archive.db")
             elapsed = round(time.time() - t0, 2)
@@ -702,66 +714,112 @@ class TransferService:
     ) -> Dict[str, Any]:
         with tempfile.TemporaryDirectory(dir=self.exports_dir, prefix=".imp_") as tmpd:
             tmp_root = Path(tmpd)
-            # 1. Extract incoming package to temp dir
+            # 1. Validate ZIP and extract ONLY archive.db first (avoids 2x disk copy on 10GB+ media!)
+            self._update_job(
+                job,
+                stage="校验归档包并读取数据库",
+                percent=2.0,
+                log=f"开始智能去重合并至现有归档 {archive_id}",
+            )
             with zipfile.ZipFile(pkg, "r") as zf:
                 safe_infos = _validate_zip_members(zf)
-                extract_list = [
+                db_zi = zf.getinfo("archive.db")
+                inc_db = _safe_extract_entry(zf, db_zi, tmp_root)
+                _verify_sqlite_db(inc_db)
+
+                # Read local custom avatar UINs before streaming avatars so local custom avatars are never overwritten
+                local_db_path = target_dir / "archive.db"
+                pre_conn = sqlite3.connect(f"file:{local_db_path}?mode=ro", uri=True, timeout=30.0)
+                try:
+                    local_custom_uins: Set[int] = {
+                        int(r[0])
+                        for r in pre_conn.execute(
+                            "SELECT uin FROM members WHERE COALESCE(TRIM(custom_avatar_path), '') != ''"
+                        ).fetchall()
+                    }
+                    local_msg_count = int(pre_conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+                finally:
+                    pre_conn.close()
+
+                # 2. Stream missing media/** and avatars/** directly from ZIP -> target_dir (zero temp copy!)
+                asset_infos = [
                     zi
                     for zi in safe_infos
                     if not zi.is_dir()
                     and (
-                        zi.filename.replace("\\", "/") == "archive.db"
-                        or zi.filename.replace("\\", "/").startswith("media/")
+                        zi.filename.replace("\\", "/").startswith("media/")
                         or zi.filename.replace("\\", "/").startswith("avatars/")
                     )
                     and not zi.filename.replace("\\", "/").startswith("cache/")
                 ]
-                total_extract = max(1, len(extract_list))
+                total_assets = max(1, len(asset_infos))
                 self._update_job(
                     job,
-                    stage="解压待合并归档包",
+                    stage=f"补齐缺失媒体与头像 (0/{len(asset_infos)})",
                     current=0,
-                    total=total_extract,
-                    percent=2.0,
-                    log=f"开始智能去重合并至现有归档 {archive_id}",
+                    total=total_assets,
+                    percent=6.0,
                 )
-                update_every = max(1, min(50, len(extract_list) // 25 or 1))
-                for idx, zi in enumerate(extract_list, start=1):
-                    _safe_extract_entry(zf, zi, tmp_root)
-                    if idx % update_every == 0 or idx == len(extract_list):
+                media_files_copied = 0
+                avatars_copied = 0
+                update_every = max(1, min(100, len(asset_infos) // 30 or 1))
+                for idx, zi in enumerate(asset_infos, start=1):
+                    norm = zi.filename.replace("\\", "/").lstrip("/")
+                    if norm.startswith("avatars/custom/"):
+                        stem = Path(norm).stem
+                        if stem.isdigit() and int(stem) in local_custom_uins:
+                            continue
+                    dst_fp = target_dir / norm
+                    if not dst_fp.exists():
+                        _safe_extract_entry(zf, zi, target_dir)
+                        if norm.startswith("media/"):
+                            media_files_copied += 1
+                        elif norm.startswith("avatars/"):
+                            avatars_copied += 1
+                    if idx % update_every == 0 or idx == len(asset_infos):
                         self._update_job(
                             job,
-                            stage=f"解压归档包 ({idx}/{len(extract_list)})",
+                            stage=f"补齐媒体与头像 ({idx}/{len(asset_infos)})",
                             current=idx,
-                            total=total_extract,
-                            percent=2.0 + (idx / total_extract) * 23.0,
+                            total=total_assets,
+                            percent=6.0 + (idx / total_assets) * 32.0,
                         )
 
-            inc_db = tmp_root / "archive.db"
-            _verify_sqlite_db(inc_db)
+            inc_check_conn = sqlite3.connect(f"file:{inc_db}?mode=ro", uri=True, timeout=30.0)
+            try:
+                total_inc_msgs = int(inc_check_conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+            finally:
+                inc_check_conn.close()
 
-            # 2. Copy missing media files (never overwrite existing MD5 files)
-            self._update_job(job, stage="补齐缺失媒体文件", percent=26.0)
-            media_files_copied = 0
-            inc_media_root = tmp_root / "media"
-            if inc_media_root.is_dir():
-                for root, _, files in os.walk(inc_media_root):
-                    root_p = Path(root)
-                    for fn in files:
-                        src_fp = root_p / fn
-                        rel = src_fp.relative_to(tmp_root)
-                        dst_fp = target_dir / rel
-                        if not dst_fp.exists():
-                            dst_fp.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(src_fp, dst_fp)
-                            media_files_copied += 1
+            # Fast-swap optimization: when incoming DB is vastly larger than local DB
+            # (e.g., merging 1.5M friend messages into 88 local messages), merge the small local DB
+            # onto the already-FTS-indexed incoming DB while strictly preserving local custom priority!
+            if total_inc_msgs >= 1000 and local_msg_count < total_inc_msgs // 4 and local_msg_count <= 20000:
+                res = self._import_merge_fast_swap(
+                    inc_db=inc_db,
+                    local_db_path=local_db_path,
+                    pkg=pkg,
+                    archive_id=archive_id,
+                    target_dir=target_dir,
+                    info=info,
+                    job=job,
+                    t0=t0,
+                    media_files_copied=media_files_copied,
+                    avatars_copied=avatars_copied,
+                    local_msg_count=local_msg_count,
+                    total_inc_msgs=total_inc_msgs,
+                )
+                self.archives.invalidate_cache(archive_id)
+                return res
 
-            # 3. Copy avatars without clobbering existing local custom avatars
-            self._update_job(job, stage="同步头像资源", percent=34.0)
-            avatars_copied = 0
-            dst_conn = sqlite3.connect(str(target_dir / "archive.db"), timeout=30.0)
+            # 3. Standard merge: merge incoming DB into existing local DB
+            dst_conn = sqlite3.connect(str(local_db_path), timeout=30.0)
             dst_conn.row_factory = sqlite3.Row
             dst_conn.execute("PRAGMA foreign_keys = ON;")
+            dst_conn.execute("PRAGMA journal_mode = WAL;")
+            dst_conn.execute("PRAGMA synchronous = NORMAL;")
+            dst_conn.execute("PRAGMA cache_size = -131072;")
+            dst_conn.execute("PRAGMA temp_store = MEMORY;")
             src_conn = sqlite3.connect(f"file:{inc_db}?mode=ro", uri=True, timeout=30.0)
             src_conn.row_factory = sqlite3.Row
 
@@ -770,39 +828,9 @@ class TransferService:
                     int(r["uin"]): r
                     for r in dst_conn.execute("SELECT * FROM members").fetchall()
                 }
-                local_custom_uins: Set[int] = {
-                    u for u, r in local_members_map.items() if (r["custom_avatar_path"] or "").strip()
-                }
-
-                # Copy avatars/cached/** if missing locally
-                inc_cached_dir = tmp_root / "avatars" / "cached"
-                if inc_cached_dir.is_dir():
-                    for fp in inc_cached_dir.rglob("*"):
-                        if not fp.is_file():
-                            continue
-                        rel = fp.relative_to(tmp_root)
-                        dst_fp = target_dir / rel
-                        if not dst_fp.exists():
-                            dst_fp.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(fp, dst_fp)
-                            avatars_copied += 1
-
-                # Copy avatars/custom/** ONLY for members without a local custom avatar
-                inc_custom_dir = tmp_root / "avatars" / "custom"
-                if inc_custom_dir.is_dir():
-                    for fp in inc_custom_dir.rglob("*"):
-                        if not fp.is_file():
-                            continue
-                        stem = fp.stem
-                        uin_from_file = int(stem) if stem.isdigit() else None
-                        if uin_from_file is not None and uin_from_file in local_custom_uins:
-                            continue
-                        rel = fp.relative_to(tmp_root)
-                        dst_fp = target_dir / rel
-                        if not dst_fp.exists():
-                            dst_fp.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(fp, dst_fp)
-                            avatars_copied += 1
+                has_inc_bookmarks = (
+                    src_conn.execute("SELECT 1 FROM bookmarks LIMIT 1").fetchone() is not None
+                )
 
                 # 4. Merge members, messages, media_assets, FTS5, aliases, bookmarks inside transaction
                 inserted_messages = 0
@@ -994,6 +1022,8 @@ class TransferService:
                         ).fetchall():
                             inc_media_by_msg.setdefault(int(ma["msg_id"]), []).append(ma)
 
+                        fts_batch: List[Tuple[int, str]] = []
+                        media_batch: List[Tuple[Any, ...]] = []
                         for msg in batch:
                             processed += 1
                             src_id = int(msg["id"])
@@ -1002,7 +1032,8 @@ class TransferService:
 
                             if dk in existing_keys:
                                 dst_msg_id = existing_keys[dk]
-                                src_id_to_dst_id[src_id] = dst_msg_id
+                                if has_inc_bookmarks:
+                                    src_id_to_dst_id[src_id] = dst_msg_id
                                 skipped_duplicates += 1
 
                                 # Upgrade locally missing media assets if incoming has non-missing!
@@ -1115,7 +1146,8 @@ class TransferService:
                             )
                             new_id = int(cur_ins.lastrowid)
                             existing_keys[dk] = new_id
-                            src_id_to_dst_id[src_id] = new_id
+                            if has_inc_bookmarks:
+                                src_id_to_dst_id[src_id] = new_id
                             inserted_messages += 1
 
                             uin_i = int(msg["sender_uin"] or 0)
@@ -1125,24 +1157,13 @@ class TransferService:
                                     new_alias_counts.get((uin_i, snap_s), 0) + 1
                                 )
 
-                            # Rebuild FTS5 index entry
+                            # Queue FTS5 & media_assets for fast batch insert
                             seg_text = segment_for_fts(msg["plain_text"])
                             if seg_text:
-                                dst_conn.execute(
-                                    "INSERT INTO messages_fts(rowid, content_segmented) VALUES (?, ?)",
-                                    (new_id, seg_text),
-                                )
+                                fts_batch.append((new_id, seg_text))
 
-                            # Copy incoming media_assets for this message
                             for ia in inc_assets:
-                                dst_conn.execute(
-                                    """
-                                    INSERT INTO media_assets (
-                                        msg_id, segment_index, sender_uin, timestamp, date_day,
-                                        media_type, md5, file_name, orig_rel_path, thumb_rel_path,
-                                        file_size, duration_sec, width, height, is_missing
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """,
+                                media_batch.append(
                                     (
                                         new_id,
                                         int(ia["segment_index"]),
@@ -1159,8 +1180,25 @@ class TransferService:
                                         int(ia["width"]),
                                         int(ia["height"]),
                                         int(ia["is_missing"]),
-                                    ),
+                                    )
                                 )
+
+                        if fts_batch:
+                            dst_conn.executemany(
+                                "INSERT INTO messages_fts(rowid, content_segmented) VALUES (?, ?)",
+                                fts_batch,
+                            )
+                        if media_batch:
+                            dst_conn.executemany(
+                                """
+                                INSERT INTO media_assets (
+                                    msg_id, segment_index, sender_uin, timestamp, date_day,
+                                    media_type, md5, file_name, orig_rel_path, thumb_rel_path,
+                                    file_size, duration_sec, width, height, is_missing
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                media_batch,
+                            )
 
                         self._update_job(
                             job,
@@ -1344,6 +1382,7 @@ class TransferService:
                         f"补齐媒体 {upgraded_media:,} 个，合并收藏 {bookmarks_merged:,} 条 ({elapsed}s)"
                     ),
                 )
+                self.archives.invalidate_cache(archive_id)
                 return {
                     "mode": "merge",
                     "archive_id": archive_id,
@@ -1362,3 +1401,513 @@ class TransferService:
             finally:
                 src_conn.close()
                 dst_conn.close()
+
+    def _import_merge_fast_swap(
+        self,
+        *,
+        inc_db: Path,
+        local_db_path: Path,
+        pkg: Path,
+        archive_id: str,
+        target_dir: Path,
+        info: Dict[str, Any],
+        job: TransferJobState,
+        t0: float,
+        media_files_copied: int,
+        avatars_copied: int,
+        local_msg_count: int,
+        total_inc_msgs: int,
+    ) -> Dict[str, Any]:
+        """Fast-path merge: use the huge already-indexed incoming DB as base and fold tiny local DB onto it.
+
+        Preserves 100% of local custom avatars, custom aliases/tags, bookmarks, collections & unique messages,
+        while avoiding re-running jieba FTS5 tokenization on 1M+ incoming rows!
+        """
+        self._update_job(
+            job,
+            stage=f"启用大归档极速合并模式（导入 {total_inc_msgs:,} 条，本地 {local_msg_count:,} 条）",
+            percent=42.0,
+            log=f"检测到超大归档包（{total_inc_msgs:,} 条 vs 本地 {local_msg_count:,} 条），自动启用极速合并以保留已有全文索引",
+        )
+        base_conn = sqlite3.connect(str(inc_db), timeout=30.0)
+        base_conn.row_factory = sqlite3.Row
+        base_conn.execute("PRAGMA foreign_keys = ON;")
+        base_conn.execute("PRAGMA journal_mode = WAL;")
+        base_conn.execute("PRAGMA synchronous = NORMAL;")
+        base_conn.execute("PRAGMA cache_size = -131072;")
+        base_conn.execute("PRAGMA temp_store = MEMORY;")
+
+        loc_conn = sqlite3.connect(f"file:{local_db_path}?mode=ro", uri=True, timeout=30.0)
+        loc_conn.row_factory = sqlite3.Row
+
+        local_only_inserted = 0
+        overlap_count = 0
+        upgraded_media = 0
+        bookmarks_merged = 0
+        local_id_to_base_id: Dict[int, int] = {}
+        new_alias_counts: Dict[Tuple[int, str], int] = {}
+
+        try:
+            # Snapshot incoming bookmarks count before merging local bookmarks
+            inc_bookmarks_count = int(base_conn.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0])
+            base_members_map: Dict[int, sqlite3.Row] = {
+                int(r["uin"]): r for r in base_conn.execute("SELECT * FROM members").fetchall()
+            }
+
+            with base_conn:
+                # 1. Fold local members onto base_conn (LOCAL custom alias/tags/avatars strictly WIN!)
+                self._update_job(job, stage="合并群成员与自定义头像设置", percent=48.0)
+                for lm in loc_conn.execute("SELECT * FROM members").fetchall():
+                    uin = int(lm["uin"])
+                    bm = base_members_map.get(uin)
+                    loc_c_path = (lm["custom_avatar_path"] or "").strip()
+                    loc_ca_path = (lm["cached_avatar_path"] or "").strip()
+                    has_loc_c = bool(loc_c_path and (target_dir / loc_c_path).is_file())
+                    has_loc_ca = bool(loc_ca_path and (target_dir / loc_ca_path).is_file())
+
+                    if bm is None:
+                        base_conn.execute(
+                            """
+                            INSERT INTO members (
+                                uin, uid, latest_nick, latest_card, role, level,
+                                custom_alias, custom_tags_json,
+                                custom_avatar_path, custom_avatar_source, custom_avatar_updated_at,
+                                cached_avatar_path, cached_avatar_source, cached_avatar_updated_at,
+                                avatar_override_enabled, msg_count, media_count,
+                                first_seen_ts, last_seen_ts
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                uin,
+                                lm["uid"],
+                                lm["latest_nick"],
+                                lm["latest_card"],
+                                int(lm["role"]),
+                                int(lm["level"]),
+                                lm["custom_alias"],
+                                lm["custom_tags_json"],
+                                loc_c_path if has_loc_c else "",
+                                lm["custom_avatar_source"] if has_loc_c else "",
+                                int(lm["custom_avatar_updated_at"]) if has_loc_c else 0,
+                                loc_ca_path if has_loc_ca else "",
+                                lm["cached_avatar_source"] if has_loc_ca else "",
+                                int(lm["cached_avatar_updated_at"]) if has_loc_ca else 0,
+                                int(lm["avatar_override_enabled"]),
+                                0,
+                                0,
+                                int(lm["first_seen_ts"]),
+                                int(lm["last_seen_ts"]),
+                            ),
+                        )
+                    else:
+                        inc_newer = int(bm["last_seen_ts"]) >= int(lm["last_seen_ts"])
+                        uid_v = bm["uid"] if (bm["uid"] and (not lm["uid"] or inc_newer)) else lm["uid"]
+                        nick_v = bm["latest_nick"] if (bm["latest_nick"] and (not lm["latest_nick"] or inc_newer)) else lm["latest_nick"]
+                        card_v = bm["latest_card"] if (bm["latest_card"] and (not lm["latest_card"] or inc_newer)) else lm["latest_card"]
+                        role_v = max(int(lm["role"]), int(bm["role"]))
+                        level_v = max(int(lm["level"]), int(bm["level"]))
+
+                        alias_v = lm["custom_alias"] or bm["custom_alias"]
+                        local_tags = (lm["custom_tags_json"] or "").strip()
+                        tags_v = lm["custom_tags_json"] if (local_tags and local_tags != "[]") else bm["custom_tags_json"]
+
+                        bm_c_path = (bm["custom_avatar_path"] or "").strip()
+                        has_bm_c = bool(bm_c_path and (target_dir / bm_c_path).is_file())
+                        if has_loc_c:
+                            c_path, c_src, c_upd, ov_en = (
+                                loc_c_path,
+                                lm["custom_avatar_source"],
+                                int(lm["custom_avatar_updated_at"]),
+                                int(lm["avatar_override_enabled"]),
+                            )
+                        elif has_bm_c:
+                            c_path, c_src, c_upd, ov_en = (
+                                bm_c_path,
+                                bm["custom_avatar_source"],
+                                int(bm["custom_avatar_updated_at"]),
+                                int(bm["avatar_override_enabled"]),
+                            )
+                        else:
+                            c_path, c_src, c_upd, ov_en = "", "", 0, int(lm["avatar_override_enabled"])
+
+                        bm_ca_path = (bm["cached_avatar_path"] or "").strip()
+                        has_bm_ca = bool(bm_ca_path and (target_dir / bm_ca_path).is_file())
+                        if has_loc_ca:
+                            ca_path, ca_src, ca_upd = loc_ca_path, lm["cached_avatar_source"], int(lm["cached_avatar_updated_at"])
+                        elif has_bm_ca:
+                            ca_path, ca_src, ca_upd = bm_ca_path, bm["cached_avatar_source"], int(bm["cached_avatar_updated_at"])
+                        else:
+                            ca_path, ca_src, ca_upd = "", "", 0
+
+                        f1, f2 = int(lm["first_seen_ts"]), int(bm["first_seen_ts"])
+                        first_v = min(x for x in (f1, f2) if x > 0) if (f1 > 0 or f2 > 0) else 0
+                        last_v = max(int(lm["last_seen_ts"]), int(bm["last_seen_ts"]))
+
+                        base_conn.execute(
+                            """
+                            UPDATE members SET
+                                uid = ?, latest_nick = ?, latest_card = ?, role = ?, level = ?,
+                                custom_alias = ?, custom_tags_json = ?,
+                                custom_avatar_path = ?, custom_avatar_source = ?, custom_avatar_updated_at = ?,
+                                cached_avatar_path = ?, cached_avatar_source = ?, cached_avatar_updated_at = ?,
+                                avatar_override_enabled = ?,
+                                first_seen_ts = ?, last_seen_ts = ?
+                            WHERE uin = ?
+                            """,
+                            (
+                                uid_v, nick_v, card_v, role_v, level_v,
+                                alias_v, tags_v,
+                                c_path, c_src, c_upd,
+                                ca_path, ca_src, ca_upd,
+                                ov_en, first_v, last_v, uin,
+                            ),
+                        )
+
+                # 2. Fold local messages onto base_conn using indexed dedup_key lookups (only ~local_msg_count lookups!)
+                self._update_job(job, stage=f"合并本地 {local_msg_count:,} 条记录至完整归档", percent=60.0)
+                loc_media_by_msg: Dict[int, List[sqlite3.Row]] = {}
+                for ma in loc_conn.execute("SELECT * FROM media_assets ORDER BY id ASC").fetchall():
+                    loc_media_by_msg.setdefault(int(ma["msg_id"]), []).append(ma)
+
+                fts_batch: List[Tuple[int, str]] = []
+                media_batch: List[Tuple[Any, ...]] = []
+                for msg in loc_conn.execute("SELECT * FROM messages ORDER BY id ASC").fetchall():
+                    loc_id = int(msg["id"])
+                    dk = msg["dedup_key"]
+                    loc_assets = loc_media_by_msg.get(loc_id, [])
+                    hit = base_conn.execute("SELECT id FROM messages WHERE dedup_key = ?", (dk,)).fetchone()
+                    if hit is not None:
+                        base_msg_id = int(hit["id"])
+                        local_id_to_base_id[loc_id] = base_msg_id
+                        overlap_count += 1
+                        # Upgrade any missing media in incoming DB using local non-missing media (and count reverse upgrades)
+                        base_assets = base_conn.execute(
+                            "SELECT id, segment_index, is_missing FROM media_assets WHERE msg_id = ?",
+                            (base_msg_id,),
+                        ).fetchall()
+                        base_missing_by_seg = {
+                            int(r["segment_index"]): int(r["id"])
+                            for r in base_assets
+                            if r["is_missing"]
+                        }
+                        base_present_segs = {
+                            int(r["segment_index"]) for r in base_assets if not r["is_missing"]
+                        }
+                        for la in loc_assets:
+                            s_idx = int(la["segment_index"])
+                            if la["is_missing"] and s_idx in base_present_segs:
+                                upgraded_media += 1
+                        seg_patches: Dict[int, Tuple[str, str]] = {}
+                        for la in loc_assets:
+                            if la["is_missing"]:
+                                continue
+                            s_idx = int(la["segment_index"])
+                            if s_idx not in base_missing_by_seg:
+                                continue
+                            rel_p = la["orig_rel_path"] or ""
+                            thumb_p = la["thumb_rel_path"] or ""
+                            if rel_p and not (target_dir / rel_p).is_file():
+                                continue
+                            cur_u = base_conn.execute(
+                                """
+                                UPDATE media_assets
+                                SET orig_rel_path = ?, thumb_rel_path = ?,
+                                    file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
+                                    width = CASE WHEN ? > 0 THEN ? ELSE width END,
+                                    height = CASE WHEN ? > 0 THEN ? ELSE height END,
+                                    is_missing = 0
+                                WHERE id = ? AND is_missing = 1
+                                """,
+                                (
+                                    rel_p, thumb_p,
+                                    int(la["file_size"]), int(la["file_size"]),
+                                    int(la["width"]), int(la["width"]),
+                                    int(la["height"]), int(la["height"]),
+                                    base_missing_by_seg[s_idx],
+                                ),
+                            )
+                            if cur_u.rowcount > 0:
+                                seg_patches[s_idx] = (rel_p, thumb_p)
+                        if seg_patches:
+                            row_seg = base_conn.execute(
+                                "SELECT segments_json FROM messages WHERE id = ?", (base_msg_id,)
+                            ).fetchone()
+                            try:
+                                segs = json.loads(row_seg["segments_json"]) if row_seg else []
+                            except Exception:
+                                segs = []
+                            if isinstance(segs, list):
+                                changed = False
+                                for s_idx, (rp, tp) in seg_patches.items():
+                                    if 0 <= s_idx < len(segs) and isinstance(segs[s_idx], dict):
+                                        segs[s_idx]["rel_path"] = rp
+                                        if tp:
+                                            segs[s_idx]["thumb_rel_path"] = tp
+                                        changed = True
+                                if changed:
+                                    base_conn.execute(
+                                        "UPDATE messages SET segments_json = ? WHERE id = ?",
+                                        (json.dumps(segs, ensure_ascii=False, separators=(",", ":")), base_msg_id),
+                                    )
+                        continue
+
+                    cur_ins = base_conn.execute(
+                        """
+                        INSERT INTO messages (
+                            dedup_key, group_id, msg_seq, msg_random, timestamp, date_day,
+                            sender_uin, sender_uid, sender_name_snapshot, msg_type,
+                            plain_text, segments_json, reply_to_seq, reply_preview_json,
+                            reactions_json, has_media, source_tag
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            dk, int(msg["group_id"]), int(msg["msg_seq"]), int(msg["msg_random"]),
+                            int(msg["timestamp"]), msg["date_day"], int(msg["sender_uin"]),
+                            msg["sender_uid"], msg["sender_name_snapshot"], msg["msg_type"],
+                            msg["plain_text"], msg["segments_json"], int(msg["reply_to_seq"]),
+                            msg["reply_preview_json"], msg["reactions_json"],
+                            int(msg["has_media"]), msg["source_tag"],
+                        ),
+                    )
+                    new_id = int(cur_ins.lastrowid)
+                    local_id_to_base_id[loc_id] = new_id
+                    local_only_inserted += 1
+
+                    uin_i = int(msg["sender_uin"] or 0)
+                    snap_s = (msg["sender_name_snapshot"] or "").strip()
+                    if uin_i > 0 and snap_s:
+                        new_alias_counts[(uin_i, snap_s)] = new_alias_counts.get((uin_i, snap_s), 0) + 1
+
+                    seg_text = segment_for_fts(msg["plain_text"])
+                    if seg_text:
+                        fts_batch.append((new_id, seg_text))
+                    for la in loc_assets:
+                        media_batch.append(
+                            (
+                                new_id, int(la["segment_index"]), int(la["sender_uin"]),
+                                int(la["timestamp"]), la["date_day"], la["media_type"],
+                                la["md5"], la["file_name"], la["orig_rel_path"], la["thumb_rel_path"],
+                                int(la["file_size"]), int(la["duration_sec"]),
+                                int(la["width"]), int(la["height"]), int(la["is_missing"]),
+                            )
+                        )
+
+                if fts_batch:
+                    base_conn.executemany(
+                        "INSERT INTO messages_fts(rowid, content_segmented) VALUES (?, ?)", fts_batch
+                    )
+                if media_batch:
+                    base_conn.executemany(
+                        """
+                        INSERT INTO media_assets (
+                            msg_id, segment_index, sender_uin, timestamp, date_day,
+                            media_type, md5, file_name, orig_rel_path, thumb_rel_path,
+                            file_size, duration_sec, width, height, is_missing
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        media_batch,
+                    )
+
+                # 3. Merge member_aliases
+                self._update_job(job, stage="合并历史群名片与收藏", percent=78.0)
+                base_aliases = {
+                    (int(r["uin"]), r["alias_name"]): (int(r["first_ts"]), int(r["last_ts"]), int(r["use_count"]))
+                    for r in base_conn.execute(
+                        "SELECT uin, alias_name, first_ts, last_ts, use_count FROM member_aliases"
+                    ).fetchall()
+                }
+                for la in loc_conn.execute(
+                    "SELECT uin, alias_name, first_ts, last_ts, use_count FROM member_aliases"
+                ).fetchall():
+                    key = (int(la["uin"]), la["alias_name"])
+                    l_fts, l_lts, l_cnt = int(la["first_ts"]), int(la["last_ts"]), int(la["use_count"])
+                    if key not in base_aliases:
+                        base_conn.execute(
+                            "INSERT INTO member_aliases (uin, alias_name, first_ts, last_ts, use_count) VALUES (?, ?, ?, ?, ?)",
+                            (key[0], key[1], l_fts, l_lts, l_cnt),
+                        )
+                        base_aliases[key] = (l_fts, l_lts, l_cnt)
+                    else:
+                        b_fts, b_lts, b_cnt = base_aliases[key]
+                        m_fts = min(x for x in (b_fts, l_fts) if x > 0) if (b_fts > 0 or l_fts > 0) else 0
+                        m_lts = max(b_lts, l_lts)
+                        new_cnt = max(b_cnt + new_alias_counts.get(key, 0), l_cnt)
+                        base_conn.execute(
+                            "UPDATE member_aliases SET first_ts = ?, last_ts = ?, use_count = ? WHERE uin = ? AND alias_name = ?",
+                            (m_fts, m_lts, new_cnt, key[0], key[1]),
+                        )
+
+                # 4. Merge local collections & bookmarks onto base_conn
+                base_cols = {r["name"]: int(r["id"]) for r in base_conn.execute("SELECT id, name FROM collections").fetchall()}
+                col_id_map: Dict[int, int] = {}
+                for lc in loc_conn.execute("SELECT * FROM collections").fetchall():
+                    cname = lc["name"]
+                    if cname in base_cols:
+                        col_id_map[int(lc["id"])] = base_cols[cname]
+                    else:
+                        cur_c = base_conn.execute(
+                            "INSERT INTO collections (name, description, color, created_at) VALUES (?, ?, ?, ?)",
+                            (cname, lc["description"], lc["color"], int(lc["created_at"])),
+                        )
+                        new_cid = int(cur_c.lastrowid)
+                        base_cols[cname] = new_cid
+                        col_id_map[int(lc["id"])] = new_cid
+
+                base_bms: Set[Tuple[int, int, str]] = {
+                    (int(r["start_msg_id"]), int(r["end_msg_id"]), r["title"])
+                    for r in base_conn.execute("SELECT start_msg_id, end_msg_id, title FROM bookmarks").fetchall()
+                }
+                dup_local_bms = 0
+                for lb in loc_conn.execute("SELECT * FROM bookmarks").fetchall():
+                    new_start = local_id_to_base_id.get(int(lb["start_msg_id"]))
+                    new_end = local_id_to_base_id.get(int(lb["end_msg_id"]))
+                    if new_start is None or new_end is None:
+                        continue
+                    bm_key = (new_start, new_end, lb["title"])
+                    if bm_key in base_bms:
+                        dup_local_bms += 1
+                        continue
+                    new_col = col_id_map.get(int(lb["collection_id"])) if lb["collection_id"] is not None else None
+                    base_conn.execute(
+                        """
+                        INSERT INTO bookmarks (
+                            collection_id, start_msg_id, end_msg_id,
+                            title, note, tags_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (new_col, new_start, new_end, lb["title"], lb["note"], lb["tags_json"], int(lb["created_at"])),
+                    )
+                    base_bms.add(bm_key)
+                bookmarks_merged = max(0, inc_bookmarks_count - dup_local_bms)
+
+                # 5. Recompute stats only if local added unique messages; otherwise update metadata directly!
+                self._update_job(job, stage="更新归档统计与元数据", percent=88.0)
+                if local_only_inserted > 0:
+                    base_conn.execute(
+                        """
+                        UPDATE members SET
+                            msg_count = COALESCE((SELECT COUNT(*) FROM messages WHERE sender_uin = members.uin), 0),
+                            media_count = COALESCE((SELECT COUNT(*) FROM media_assets WHERE sender_uin = members.uin), 0),
+                            first_seen_ts = COALESCE((SELECT MIN(timestamp) FROM messages WHERE sender_uin = members.uin AND timestamp > 0), 0),
+                            last_seen_ts = COALESCE((SELECT MAX(timestamp) FROM messages WHERE sender_uin = members.uin), 0)
+                        """
+                    )
+                    base_conn.execute("DELETE FROM daily_stats")
+                    base_conn.execute(
+                        """
+                        INSERT INTO daily_stats (date_day, msg_count, active_senders, media_count)
+                        SELECT
+                            date_day,
+                            COUNT(*),
+                            COUNT(DISTINCT CASE WHEN sender_uin > 0 THEN sender_uin END),
+                            SUM(CASE WHEN has_media > 0 THEN 1 ELSE 0 END)
+                        FROM messages
+                        WHERE date_day != ''
+                        GROUP BY date_day
+                        """
+                    )
+
+                total_msgs, min_ts, max_ts = base_conn.execute(
+                    "SELECT COUNT(*), COALESCE(MIN(CASE WHEN timestamp>0 THEN timestamp END), 0), COALESCE(MAX(timestamp), 0) FROM messages"
+                ).fetchone()
+                local_meta = dict(loc_conn.execute("SELECT key, value FROM archive_meta").fetchall())
+                base_meta = dict(base_conn.execute("SELECT key, value FROM archive_meta").fetchall())
+                try:
+                    sources = json.loads(local_meta.get("sources_json") or "[]")
+                    if not isinstance(sources, list):
+                        sources = []
+                except Exception:
+                    sources = []
+                now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+                inserted_from_pkg = max(0, total_inc_msgs - overlap_count)
+                sources.append(
+                    {
+                        "source_tag": f"pkg:{pkg.name}",
+                        "imported_at": now_str,
+                        "inserted": inserted_from_pkg,
+                        "duplicates": overlap_count,
+                    }
+                )
+                group_id = int(local_meta.get("group_id") or base_meta.get("group_id") or info["group_id"] or 0)
+                group_name = local_meta.get("group_name") or base_meta.get("group_name") or info["group_name"] or archive_id
+                base_conn.executemany(
+                    "INSERT OR REPLACE INTO archive_meta(key, value) VALUES (?, ?)",
+                    [
+                        ("group_id", str(group_id)),
+                        ("group_name", group_name),
+                        ("total_messages", str(int(total_msgs))),
+                        ("first_ts", str(int(min_ts))),
+                        ("last_ts", str(int(max_ts))),
+                        ("updated_at", now_str),
+                        ("sources_json", json.dumps(sources, ensure_ascii=False)),
+                    ],
+                )
+                if local_meta.get("created_at"):
+                    base_conn.execute(
+                        "INSERT OR REPLACE INTO archive_meta(key, value) VALUES ('created_at', ?)",
+                        (local_meta["created_at"],),
+                    )
+
+            # Flush WAL into single clean file before atomic swap
+            base_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            base_conn.execute("PRAGMA journal_mode = DELETE;")
+        finally:
+            loc_conn.close()
+            base_conn.close()
+
+        # Atomically replace local archive.db with the merged DB (cleaning old -wal/-shm sidecars)
+        self._update_job(job, stage="原子切换合并后数据库", percent=96.0)
+        for suffix in ("-wal", "-shm"):
+            inc_sc = inc_db.with_name(inc_db.name + suffix)
+            if inc_sc.exists():
+                try:
+                    inc_sc.unlink()
+                except OSError:
+                    pass
+
+        swapped = False
+        for _ in range(5):
+            try:
+                for suffix in ("-wal", "-shm"):
+                    sc = local_db_path.with_name(local_db_path.name + suffix)
+                    if sc.exists():
+                        sc.unlink()
+                os.replace(inc_db, local_db_path)
+                swapped = True
+                break
+            except OSError:
+                time.sleep(0.15)
+
+        if not swapped:
+            # Safe transactional fallback if another reader temporarily holds local_db_path or cross-drive
+            src_b = sqlite3.connect(f"file:{inc_db}?mode=ro", uri=True, timeout=30.0)
+            dst_b = sqlite3.connect(str(local_db_path), timeout=30.0)
+            try:
+                src_b.backup(dst_b)
+            finally:
+                src_b.close()
+                dst_b.close()
+
+        elapsed = round(time.time() - t0, 2)
+        self._update_job(
+            job,
+            log=(
+                f"极速合并完成：新增 {inserted_from_pkg:,} 条，跳过重复 {overlap_count:,} 条，"
+                f"补齐媒体 {upgraded_media:,} 个，合并收藏 {bookmarks_merged:,} 条 ({elapsed}s)"
+            ),
+        )
+        return {
+            "mode": "merge",
+            "archive_id": archive_id,
+            "group_id": group_id,
+            "group_name": group_name,
+            "inserted_messages": inserted_from_pkg,
+            "skipped_duplicates": overlap_count,
+            "upgraded_media": upgraded_media,
+            "copied_media": media_files_copied,
+            "media_files_copied": media_files_copied,
+            "avatars_copied": avatars_copied,
+            "bookmarks_merged": bookmarks_merged,
+            "total_messages": int(total_msgs),
+            "elapsed_sec": elapsed,
+        }
